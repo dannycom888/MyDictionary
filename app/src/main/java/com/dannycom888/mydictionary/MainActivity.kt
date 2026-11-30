@@ -39,8 +39,15 @@ class MainActivity : Activity() {
     private var historyAdapter: ArrayAdapter<String>? = null
     private var suggestSeq = 0
 
+    /** External lookup (from LookupActivity) waiting for the dictionary scan. */
+    private var pendingLookup: String? = null
+    private var scanCompleted = false
+
     companion object {
         private const val REQ_PICK_TREE = 1001
+
+        /** Query handed over by LookupActivity (PROCESS_TEXT entry). */
+        const val EXTRA_LOOKUP_QUERY = "lookup_query"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -117,7 +124,29 @@ class MainActivity : Activity() {
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
         })
 
+        // Cold start via the external lookup entry: remember the query;
+        // the rescan completion below runs it once dictionaries are in.
+        pendingLookup = intent.getStringExtra(EXTRA_LOOKUP_QUERY)
         rescan(showToast = false)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val query = intent.getStringExtra(EXTRA_LOOKUP_QUERY) ?: return
+        if (scanCompleted) {
+            performLookup(query)
+        } else {
+            // A scan is still running; its completion will pick this up.
+            pendingLookup = query
+        }
+    }
+
+    /** Run an external lookup exactly like a submitted in-app query. */
+    private fun performLookup(query: String) {
+        searchBox.setText(query)
+        searchBox.setSelection(query.length)
+        openWord(query)
     }
 
     override fun onResume() {
@@ -139,6 +168,11 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "已找到 ${Library.handles.size} 本词典", Toast.LENGTH_SHORT).show()
                 }
                 scheduleSuggestions(searchBox.text.toString().trim())
+                scanCompleted = true
+                pendingLookup?.let { query ->
+                    pendingLookup = null
+                    performLookup(query)
+                }
             }
         }
     }

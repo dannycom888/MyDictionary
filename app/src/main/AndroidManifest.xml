@@ -36,6 +36,23 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- External lookup entry: shows up as 「查字典」 in other apps'
+             text-selection toolbars (ACTION_PROCESS_TEXT). No UI of its
+             own; forwards the selected text to MainActivity's normal
+             search flow. Read-only — never returns a replacement text. -->
+        <activity
+            android:name=".LookupActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:label="查字典"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
         <activity
             android:name=".EntryActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"
