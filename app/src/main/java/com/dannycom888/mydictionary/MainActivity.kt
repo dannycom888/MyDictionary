@@ -83,11 +83,26 @@ class MainActivity : Activity() {
         })
         root.addView(titleRow)
 
+        // v1.0.4: the search bar is the star of this screen — move it
+        // down with clear breathing room above it.
+        root.addView(View(this), LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(30)))
+
         searchBox = EditText(this).apply {
-            hint = strings.searchHint
+            hint = "🔍 " + strings.searchHint
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_SEARCH
-            textSize = 18f
+            textSize = 20f
+            minHeight = dp(56)
+            setHintTextColor(android.graphics.Color.rgb(85, 85, 85))
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = dp(14).toFloat()
+                setColor(android.graphics.Color.rgb(255, 252, 240))
+                setStroke(dp(2), android.graphics.Color.rgb(212, 175, 55))
+            }
+            elevation = dp(4).toFloat()
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEARCH) {
                     val w = text.toString().trim()
@@ -99,11 +114,20 @@ class MainActivity : Activity() {
         root.addView(searchBox, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
+        // Comfortable space between the search bar and the action row.
+        root.addView(View(this), LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(14)))
+
         val buttonRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        buttonRow.addView(button(strings.lookup) {
+        val lookupButton = button(strings.lookup) {
             val w = searchBox.text.toString().trim()
             if (w.isNotEmpty()) openWord(w)
-        })
+        }
+        // Primary action: same gold accent as the search-bar frame.
+        lookupButton.setBackgroundColor(android.graphics.Color.rgb(212, 175, 55))
+        lookupButton.setTextColor(android.graphics.Color.BLACK)
+        lookupButton.typeface = android.graphics.Typeface.DEFAULT_BOLD
+        buttonRow.addView(lookupButton)
         buttonRow.addView(button(strings.manage) {
             startActivity(Intent(this, ManageActivity::class.java))
         })
