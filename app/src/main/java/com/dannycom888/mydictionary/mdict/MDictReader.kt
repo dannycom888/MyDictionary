@@ -207,6 +207,11 @@ class MDictReader(
         val start = keyOffsets[index]
         val end = if (index + 1 < keyOffsets.size) keyOffsets[index + 1] else recordTotalDecomp
         if (end <= start) return ByteArray(0)
+        // Defense in depth (v1.0.3): never let a corrupt/absurd length
+        // turn into a giant allocation — fail cleanly instead.
+        require(start >= 0 && end <= recordTotalDecomp && end - start <= MAX_ENTRY_BYTES) {
+            "词条长度异常（$start..$end），已拒绝读取"
+        }
         // locate block containing start: last block with decompStart <= start
         var blockIdx = 0
         run {
@@ -263,7 +268,14 @@ class MDictReader(
         synchronized(blockCache) {
             blockCache[blockIdx]?.let { return it }
         }
-        val comp = source.readAt(recordCompStart[blockIdx], recordCompSizes[blockIdx].toInt())
+        // Defense in depth (v1.0.3): sanity-bound the declared sizes
+        // before allocating / reading anything.
+        val compSize = recordCompSizes[blockIdx]
+        val decompSize = recordDecompSizes[blockIdx]
+        require(compSize >= 0 && compSize <= source.size() && decompSize in 0..MAX_BLOCK_BYTES) {
+            "记录块长度异常（comp=$compSize, decomp=$decompSize），已拒绝读取"
+        }
+        val comp = source.readAt(recordCompStart[blockIdx], compSize.toInt())
         val block = decompressBlock(comp, 0, comp.size, "词条")
         synchronized(blockCache) { blockCache[blockIdx] = block }
         return block
@@ -335,6 +347,10 @@ class MDictReader(
     }
 
     companion object {
+        /** Hard caps so corrupt data can never force a giant allocation. */
+        const val MAX_BLOCK_BYTES: Long = 256L * 1024 * 1024
+        const val MAX_ENTRY_BYTES: Long = 256L * 1024 * 1024
+
         fun beInt(b: ByteArray, off: Int): Int =
             ((b[off].toInt() and 0xff) shl 24) or ((b[off + 1].toInt() and 0xff) shl 16) or
                 ((b[off + 2].toInt() and 0xff) shl 8) or (b[off + 3].toInt() and 0xff)
@@ -351,6 +367,10 @@ class MDictReader(
                 val n = inflater.inflate(buf)
                 if (n == 0) break
                 out.write(buf, 0, n)
+                if (out.size() > MAX_BLOCK_BYTES) {
+                    inflater.end()
+                    throw IllegalStateException("解压长度超过上限，已拒绝（数据可能损坏）")
+                }
             }
             inflater.end()
             return out.toByteArray()
@@ -360,6 +380,9 @@ class MDictReader(
          *  The type is a single significant byte (02 00 00 00 = zlib) —
          *  readmdict compares it byte-wise, NOT as a big-endian int. */
         fun decompressBlock(data: ByteArray, off: Int, len: Int, what: String): ByteArray {
+            require(len >= 8 && len <= MAX_BLOCK_BYTES && off >= 0 && off + len <= data.size) {
+                "$what 块长度异常（len=$len），已拒绝读取"
+            }
             val type = data[off].toInt() and 0xff
             return when (type) {
                 0 -> data.copyOfRange(off + 8, off + len)

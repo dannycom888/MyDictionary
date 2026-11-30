@@ -19,21 +19,22 @@ class ManageActivity : Activity() {
 
     private lateinit var listView: ListView
     private lateinit var adapter: DictAdapter
+    private lateinit var strings: UiStrings.S
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        title = "词典管理"
+        strings = UiStrings.s(this)
+        title = strings.manage
         val root = verticalLayout()
-        root.addView(textView("词典管理", 20f, bold = true))
+        root.addView(textView(strings.manage, 20f, bold = true))
         root.addView(textView(
-            "词典在 ${Storage.rootDir().absolutePath}/Dicts/，发音库在 AudioLib/。" +
-                "顺序就是查词结果的显示顺序。", 13f))
+            strings.manageIntro(Storage.rootDir().absolutePath), 13f))
         listView = ListView(this)
         adapter = DictAdapter()
         listView.adapter = adapter
         root.addView(listView, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        root.addView(button("重新扫描") {
+        root.addView(button(strings.rescan) {
             Thread { Library.rescan(this) }.start()
             // give the scan a moment, then refresh
             listView.postDelayed({ adapter.notifyDataSetChanged() }, 600)
@@ -61,7 +62,7 @@ class ManageActivity : Activity() {
             })
             texts.addView(TextView(this@ManageActivity).apply {
                 text = formatSize(handle.size) +
-                    (handle.loadError?.let { " · 读取失败：$it" } ?: "")
+                    (handle.loadError?.let { " · ${strings.loadFailed}: $it" } ?: "")
                 textSize = 13f
             })
             row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))

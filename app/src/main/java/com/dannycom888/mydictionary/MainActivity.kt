@@ -38,6 +38,7 @@ class MainActivity : Activity() {
     private var suggestionAdapter: ArrayAdapter<String>? = null
     private var historyAdapter: ArrayAdapter<String>? = null
     private var suggestSeq = 0
+    private lateinit var strings: UiStrings.S
 
     /** External lookup (from LookupActivity) waiting for the dictionary scan. */
     private var pendingLookup: String? = null
@@ -52,14 +53,38 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        title = "我的字典"
+        strings = UiStrings.s(this)
+        title = strings.appTitle
 
         val root = verticalLayout()
 
-        root.addView(textView("我的字典", 22f, bold = true))
+        // Title row + 中/EN toggle (two small buttons, selected = gold,
+        // the convention from his other apps).
+        val titleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        titleRow.addView(textView(strings.appTitle, 22f, bold = true),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val currentLang = UiStrings.lang(this)
+        for ((label, lang) in listOf("中" to UiStrings.Lang.ZH, "EN" to UiStrings.Lang.EN)) {
+            val b = button(label) {
+                if (UiStrings.lang(this) != lang) {
+                    UiStrings.setLang(this, lang)
+                    recreate()
+                }
+            }
+            if (lang == currentLang) {
+                b.setBackgroundColor(android.graphics.Color.rgb(212, 175, 55))
+                b.setTextColor(android.graphics.Color.BLACK)
+                b.typeface = android.graphics.Typeface.DEFAULT_BOLD
+            }
+            titleRow.addView(b)
+        }
+        titleRow.addView(button(strings.about) {
+            startActivity(Intent(this, AboutActivity::class.java))
+        })
+        root.addView(titleRow)
 
         searchBox = EditText(this).apply {
-            hint = "输入英文或中文查词"
+            hint = strings.searchHint
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             textSize = 18f
@@ -75,14 +100,14 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
         val buttonRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        buttonRow.addView(button("查词") {
+        buttonRow.addView(button(strings.lookup) {
             val w = searchBox.text.toString().trim()
             if (w.isNotEmpty()) openWord(w)
         })
-        buttonRow.addView(button("词典管理") {
+        buttonRow.addView(button(strings.manage) {
             startActivity(Intent(this, ManageActivity::class.java))
         })
-        buttonRow.addView(button("重新扫描") {
+        buttonRow.addView(button(strings.rescan) {
             rescan(showToast = true)
         })
         root.addView(buttonRow)
@@ -100,7 +125,7 @@ class MainActivity : Activity() {
         root.addView(suggestionList, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        historyTitle = textView("历史记录", 15f, bold = true)
+        historyTitle = textView(strings.history, 15f, bold = true)
         root.addView(historyTitle)
         historyList = ListView(this)
         historyList.setOnItemClickListener { _, _, position, _ ->
@@ -109,7 +134,7 @@ class MainActivity : Activity() {
         root.addView(historyList, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        root.addView(button("清除历史") {
+        root.addView(button(strings.clearHistory) {
             Library.clearHistory(this)
             refreshHistory()
         })
@@ -157,7 +182,7 @@ class MainActivity : Activity() {
     }
 
     private fun rescan(showToast: Boolean) {
-        statusText.text = "正在扫描词典…"
+        statusText.text = strings.scanning
         thread {
             Library.rescan(this)
             handler.post {
@@ -165,10 +190,14 @@ class MainActivity : Activity() {
                 refreshAccessBox()
                 refreshHistory()
                 if (showToast) {
-                    Toast.makeText(this, "已找到 ${Library.handles.size} 本词典", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, strings.foundToast(Library.handles.size), Toast.LENGTH_SHORT).show()
                 }
                 scheduleSuggestions(searchBox.text.toString().trim())
                 scanCompleted = true
+                // v1.0.3 perf: pre-parse enabled dictionaries' key indexes
+                // in the background so the first lookup is not the one
+                // paying for all of them, one after another.
+                Library.warmUp(this@MainActivity)
                 pendingLookup?.let { query ->
                     pendingLookup = null
                     performLookup(query)
@@ -181,11 +210,10 @@ class MainActivity : Activity() {
         val n = Library.handles.size
         val audio = Library.audioLibNames()
         statusText.text = when {
-            n == 0 -> "还没有找到词典。\n请把词典文件夹拷进 ${Storage.rootDir().absolutePath}/Dicts/，" +
-                "把发音库（.mdd）放进 AudioLib/，然后点「重新扫描」。"
-            else -> "已加载 $n 本词典" +
-                (if (audio.isNotEmpty()) "，发音库 ${audio.size} 个" else "") +
-                (if (Library.backendDescription.isNotEmpty()) "（来源：${Library.backendDescription}）" else "")
+            n == 0 -> strings.noDicts(Storage.rootDir().absolutePath)
+            else -> strings.loaded(
+                n, audio.size,
+                UiStrings.backendDisplay(this, Library.backendDescription))
         }
     }
 
@@ -193,12 +221,10 @@ class MainActivity : Activity() {
         accessBox.removeAllViews()
         val needAccess = !Storage.hasAllFilesAccess(this) && Library.getSafTreeUri(this) == null
         if (!needAccess) return
-        accessBox.addView(textView(
-            "提示：要读取文件管理器拷进 MyDictionary 的词典，需要「全部文件访问」权限，" +
-                "或在下面选一次 MyDictionary 文件夹。", 13f))
+        accessBox.addView(textView(strings.accessHint, 13f))
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         if (Build.VERSION.SDK_INT >= 30) {
-            row.addView(button("授予全部文件访问") {
+            row.addView(button(strings.grantAllFiles) {
                 try {
                     val intent = Intent(
                         Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
@@ -210,12 +236,12 @@ class MainActivity : Activity() {
                 }
             })
         } else {
-            row.addView(button("授予存储权限") {
+            row.addView(button(strings.grantStorage) {
                 requestPermissions(
                     arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE), 7)
             })
         }
-        row.addView(button("选择 MyDictionary 文件夹") {
+        row.addView(button(strings.pickFolder) {
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
             startActivityForResult(intent, REQ_PICK_TREE)
         })

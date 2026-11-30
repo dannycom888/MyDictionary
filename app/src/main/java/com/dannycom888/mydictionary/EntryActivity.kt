@@ -8,7 +8,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
-import android.view.View
+import android.view.ViewGroup
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -16,15 +16,26 @@ import android.webkit.WebViewClient
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.URLDecoder
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 /**
  * Results page: one WebView stacking every enabled dictionary's entry for
  * the word, in management order, each under its dictionary's name.
+ *
+ * v1.0.3: dictionaries are looked up IN PARALLEL (fixed pool) and each
+ * section is filled into its pre-created placeholder as soon as THAT
+ * dictionary finishes — the user sees the first results immediately
+ * instead of waiting for the slowest dictionary. All background paths
+ * catch Throwable (an OutOfMemoryError must degrade, not kill the
+ * process), and the WebView is stopped + destroyed in onDestroy with
+ * every UI post guarded by the destroyed flag.
  *
  * Resource serving: relative references inside entry HTML are rewritten to
  * https://dict.local/<dictIndex>/<name> and intercepted here, resolved
@@ -42,14 +53,26 @@ class EntryActivity : Activity(), TextToSpeech.OnInitListener {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var webView: WebView
     private lateinit var statusText: TextView
+    private lateinit var strings: UiStrings.S
     private var word: String = ""
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var player: MediaPlayer? = null
+
+    @Volatile
     private var dictsInOrder: List<DictHandle> = emptyList()
+
+    @Volatile
+    private var destroyed = false
+    private var lookupPool: java.util.concurrent.ExecutorService? = null
+
+    // Progressive rendering state — main thread only.
+    private var pageReady = false
+    private val pendingFills = ArrayList<Pair<Int, String>>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        strings = UiStrings.s(this)
         word = intent.getStringExtra(EXTRA_WORD)?.trim() ?: ""
         title = word
         tts = TextToSpeech(this, this)
@@ -57,11 +80,12 @@ class EntryActivity : Activity(), TextToSpeech.OnInitListener {
         val root = verticalLayout()
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         bar.addView(textView(word, 20f, bold = true))
-        bar.addView(button("🔊 朗读") { speakWord() })
-        bar.addView(button("发音") { playWordAudio() })
+        bar.addView(button(strings.speak) { speakWord() })
+        bar.addView(button(strings.pronounce) { playWordAudio() })
+        bar.addView(button(strings.readSelection) { speakSelection() })
         root.addView(bar)
 
-        statusText = textView("正在查词…", 14f)
+        statusText = textView(strings.entryLoading, 14f)
         root.addView(statusText)
 
         webView = WebView(this).apply {
@@ -79,45 +103,109 @@ class EntryActivity : Activity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
-        tts?.shutdown()
-        player?.release()
+        destroyed = true
+        try { lookupPool?.shutdownNow() } catch (t: Throwable) { /* ignore */ }
+        try {
+            webView.stopLoading()
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.destroy()
+        } catch (t: Throwable) { /* already gone */ }
+        try { tts?.shutdown() } catch (t: Throwable) { /* ignore */ }
+        try { player?.release() } catch (t: Throwable) { /* ignore */ }
         super.onDestroy()
     }
+
+    private fun alive(): Boolean = !destroyed && !isFinishing && !isDestroyed
 
     override fun onInit(status: Int) {
         ttsReady = status == TextToSpeech.SUCCESS
     }
 
     private fun loadEntries() {
-        thread {
-            dictsInOrder = Library.enabledHandles(this)
-            val sections = StringBuilder()
-            var found = 0
-            dictsInOrder.forEachIndexed { idx, handle ->
-                val html = try {
-                    handle.reader?.lookup(word)
-                } catch (e: Exception) {
-                    null
-                }
-                if (html != null) {
-                    found++
-                    sections.append("<div class=\"dictname\">")
-                        .append(escapeHtml(handle.name))
-                        .append("</div><div class=\"entry\">")
-                        .append(rewriteRefs(html, idx))
-                        .append("</div>")
-                }
+        thread(name = "dict-lookup-setup") {
+            val handles = try {
+                Library.enabledHandles(this)
+            } catch (t: Throwable) {
+                emptyList()
             }
-            val page = buildPage(sections.toString())
+            dictsInOrder = handles
             handler.post {
-                statusText.text = when {
-                    dictsInOrder.isEmpty() -> "没有启用的词典，请先在「词典管理」里启用。"
-                    found == 0 -> "「$word」在已启用的词典里都没有查到。"
-                    else -> "在 $found 本词典里查到「$word」"
+                if (!alive()) return@post
+                if (handles.isEmpty()) {
+                    statusText.text = strings.noEnabled()
+                    webView.loadDataWithBaseURL(RES_HOST, buildPage(""), "text/html", "utf-8", null)
+                    return@post
                 }
-                webView.loadDataWithBaseURL(RES_HOST, page, "text/html", "utf-8", null)
+                // Skeleton page first: ordered placeholders, filled as
+                // each dictionary's lookup completes.
+                webView.loadDataWithBaseURL(
+                    RES_HOST, buildSkeleton(handles), "text/html", "utf-8", null)
+                startParallelLookup(handles)
             }
         }
+    }
+
+    private fun startParallelLookup(handles: List<DictHandle>) {
+        val total = handles.size
+        val done = AtomicInteger(0)
+        val found = AtomicInteger(0)
+        val pool = Executors.newFixedThreadPool(minOf(4, total)) { r ->
+            Thread(r, "dict-lookup").apply { isDaemon = true }
+        }
+        lookupPool = pool
+        handles.forEachIndexed { idx, handle ->
+            pool.execute {
+                val filledHtml: String? = try {
+                    handle.reader?.lookup(word)?.let { rewriteRefs(it, idx) }
+                } catch (t: Throwable) {
+                    null // one broken dictionary must not kill the page
+                }
+                if (filledHtml != null) found.incrementAndGet()
+                val d = done.incrementAndGet()
+                handler.post {
+                    if (!alive()) return@post
+                    if (filledHtml != null) fillSection(idx, filledHtml)
+                    statusText.text = if (d >= total) {
+                        if (found.get() == 0) strings.notFound(word)
+                        else strings.foundStatus(found.get(), total, word)
+                    } else {
+                        strings.progress(d, total, found.get())
+                    }
+                }
+            }
+        }
+        pool.shutdown()
+    }
+
+    /** Fill one dictionary's placeholder; queued until the page exists. */
+    private fun fillSection(idx: Int, entryHtml: String) {
+        if (!pageReady) {
+            pendingFills.add(idx to entryHtml)
+            return
+        }
+        try {
+            webView.evaluateJavascript(
+                "document.getElementById('sec-$idx').innerHTML = " +
+                    JSONObject.quote(entryHtml) + ";", null)
+        } catch (t: Throwable) { /* view going away */ }
+    }
+
+    private fun flushPendingFills() {
+        pageReady = true
+        val queued = pendingFills.toList()
+        pendingFills.clear()
+        for ((idx, html) in queued) fillSection(idx, html)
+    }
+
+    private fun buildSkeleton(handles: List<DictHandle>): String {
+        val body = StringBuilder()
+        handles.forEachIndexed { idx, handle ->
+            body.append("<div class=\"dictname\">")
+                .append(escapeHtml(handle.name))
+                .append("</div><div class=\"entry\" id=\"sec-")
+                .append(idx).append("\"></div>")
+        }
+        return buildPage(body.toString())
     }
 
     private fun buildPage(body: String): String = """
@@ -156,20 +244,79 @@ class EntryActivity : Activity(), TextToSpeech.OnInitListener {
     private fun speakWord() {
         val engine = tts
         if (engine == null || !ttsReady) {
-            Toast.makeText(this, "朗读还没准备好", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, strings.ttsNotReady, Toast.LENGTH_SHORT).show()
             return
         }
-        val isChinese = word.any { it.code in 0x4E00..0x9FFF }
-        engine.language = if (isChinese) Locale.SIMPLIFIED_CHINESE else Locale.US
-        engine.speak(word, TextToSpeech.QUEUE_FLUSH, null, "word")
+        speakRuns(engine, TtsRuns.split(word))
+    }
+
+    /** 「朗读选中」: read the whole current WebView selection aloud. */
+    private fun speakSelection() {
+        val engine = tts
+        if (engine == null || !ttsReady) {
+            Toast.makeText(this, strings.ttsNotReady, Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            webView.evaluateJavascript("window.getSelection().toString()") { result ->
+                if (!alive()) return@evaluateJavascript
+                val selected = try {
+                    if (result == null || result == "null") ""
+                    else org.json.JSONArray("[$result]").getString(0)
+                } catch (t: Throwable) {
+                    ""
+                }.trim()
+                if (selected.isEmpty()) {
+                    Toast.makeText(this, strings.selectFirst, Toast.LENGTH_SHORT).show()
+                } else {
+                    speakRuns(engine, TtsRuns.split(selected))
+                }
+            }
+        } catch (t: Throwable) {
+            Toast.makeText(this, strings.selectFirst, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /**
+     * Speak language runs in order: first run flushes whatever is
+     * playing, the rest queue. Each run gets its matching voice; if a
+     * needed voice's language data is unavailable, say so instead of
+     * failing silently.
+     */
+    private fun speakRuns(engine: TextToSpeech, runs: List<TtsRuns.Run>) {
+        if (runs.isEmpty()) return
+        try {
+            engine.stop()
+            var first = true
+            for ((i, run) in runs.withIndex()) {
+                val locale = if (run.cjk) Locale.SIMPLIFIED_CHINESE else Locale.US
+                val avail = try { engine.isLanguageAvailable(locale) } catch (t: Throwable) { -1 }
+                if (avail < TextToSpeech.LANG_AVAILABLE) {
+                    Toast.makeText(this, strings.ttsLangUnavailable, Toast.LENGTH_LONG).show()
+                    if (first) return
+                    continue
+                }
+                engine.language = locale
+                val mode = if (first) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                engine.speak(run.text, mode, null, "run-$i")
+                first = false
+            }
+        } catch (t: Throwable) {
+            Toast.makeText(this, strings.ttsNotReady, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun playWordAudio() {
-        thread {
-            val bytes = Library.findAudio(word, dictsInOrder)
+        thread(name = "dict-audio") {
+            val bytes = try {
+                Library.findAudio(word, dictsInOrder)
+            } catch (t: Throwable) {
+                null
+            }
             handler.post {
+                if (!alive()) return@post
                 if (bytes == null) {
-                    Toast.makeText(this, "发音库里没有这个词的音频，用「朗读」试试", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, strings.noAudioUseSpeak, Toast.LENGTH_SHORT).show()
                 } else {
                     playBytes(bytes, "mp3")
                 }
@@ -187,12 +334,19 @@ class EntryActivity : Activity(), TextToSpeech.OnInitListener {
                 prepare()
                 start()
             }
-        } catch (e: Exception) {
-            Toast.makeText(this, "音频播放失败：${e.message}", Toast.LENGTH_SHORT).show()
+        } catch (t: Throwable) {
+            if (alive()) {
+                Toast.makeText(this, strings.audioFailed(t.message), Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
     private inner class DictWebViewClient : WebViewClient() {
+        override fun onPageFinished(view: WebView?, url: String?) {
+            super.onPageFinished(view, url)
+            if (alive()) flushPendingFills()
+        }
+
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
             val url = request?.url ?: return false
             return handleUrl(url)
@@ -209,9 +363,11 @@ class EntryActivity : Activity(), TextToSpeech.OnInitListener {
             return when (scheme) {
                 "entry", "bword", "mdict" -> {
                     val raw = url.toString().substringAfter("://", "")
-                    val target = URLDecoder.decode(raw.substringBefore('#'), "UTF-8").trim()
+                    val target = try {
+                        URLDecoder.decode(raw.substringBefore('#'), "UTF-8").trim()
+                    } catch (t: Throwable) { "" }
                     if (target.isNotEmpty() && !target.startsWith("#")) {
-                        Library.addHistory(this@EntryActivity, target)
+                        try { Library.addHistory(this@EntryActivity, target) } catch (t: Throwable) { /* ignore */ }
                         startActivity(Intent(this@EntryActivity, EntryActivity::class.java).apply {
                             putExtra(EXTRA_WORD, target)
                         })
@@ -220,16 +376,23 @@ class EntryActivity : Activity(), TextToSpeech.OnInitListener {
                 }
                 "sound" -> {
                     val raw = url.toString().substringAfter("://", "")
-                    val name = URLDecoder.decode(raw.substringBefore('#'), "UTF-8").trim()
-                    thread {
-                        val bytes = Library.findAudio(name, dictsInOrder)
+                    val name = try {
+                        URLDecoder.decode(raw.substringBefore('#'), "UTF-8").trim()
+                    } catch (t: Throwable) { "" }
+                    thread(name = "dict-sound") {
+                        val bytes = try {
+                            Library.findAudio(name, dictsInOrder)
+                        } catch (t: Throwable) {
+                            null
+                        }
                         handler.post {
+                            if (!alive()) return@post
                             if (bytes != null) {
                                 val ext = name.substringAfterLast('.', "mp3").lowercase()
                                     .takeIf { it in setOf("mp3", "wav", "ogg", "m4a", "spx", "amr") } ?: "mp3"
                                 playBytes(bytes, ext)
                             } else {
-                                Toast.makeText(this@EntryActivity, "没有找到这个发音", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(this@EntryActivity, strings.audioNotFound, Toast.LENGTH_SHORT).show()
                             }
                         }
                     }
@@ -241,15 +404,19 @@ class EntryActivity : Activity(), TextToSpeech.OnInitListener {
         }
 
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-            val url = request?.url?.toString() ?: return null
-            if (!url.startsWith(RES_HOST)) return null
-            val rest = url.removePrefix(RES_HOST).substringBefore('?').substringBefore('#')
-            val idx = rest.substringBefore('/').toIntOrNull() ?: return notFound()
-            val name = URLDecoder.decode(rest.substringAfter('/', ""), "UTF-8")
-            val handle = dictsInOrder.getOrNull(idx) ?: return notFound()
-            val bytes = try { handle.resource(name) } catch (e: Exception) { null }
-                ?: return notFound()
-            return WebResourceResponse(mimeFor(name), null, ByteArrayInputStream(bytes))
+            return try {
+                val url = request?.url?.toString() ?: return null
+                if (!url.startsWith(RES_HOST)) return null
+                val rest = url.removePrefix(RES_HOST).substringBefore('?').substringBefore('#')
+                val idx = rest.substringBefore('/').toIntOrNull() ?: return notFound()
+                val name = URLDecoder.decode(rest.substringAfter('/', ""), "UTF-8")
+                val handle = dictsInOrder.getOrNull(idx) ?: return notFound()
+                val bytes = try { handle.resource(name) } catch (t: Throwable) { null }
+                    ?: return notFound()
+                WebResourceResponse(mimeFor(name), null, ByteArrayInputStream(bytes))
+            } catch (t: Throwable) {
+                notFound()
+            }
         }
 
         private fun notFound() =

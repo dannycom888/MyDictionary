@@ -142,6 +142,7 @@ object Library {
         backendDescription = backend
         audioSources = audio
         audioReaders = null
+        warmUpStarted = false // new handle objects — allow warming again
 
         val p = prefs(context)
         val savedOrder = (p.getString(KEY_ORDER, "") ?: "")
@@ -155,6 +156,37 @@ object Library {
             if (ordered.none { it.id == s.id }) ordered.add(DictHandle(s))
         }
         handles = ordered
+    }
+
+    @Volatile
+    private var warmUpStarted = false
+
+    /**
+     * Pre-open the enabled dictionaries' readers on a background thread
+     * (v1.0.3 perf): the first lookup used to pay the full key-index
+     * parse of every dictionary one after another. Warm-up pays it once
+     * at startup instead. Never blocks the UI; failures are recorded on
+     * the handle (loadError) exactly as a lazy first open would do.
+     */
+    fun warmUp(context: Context) {
+        if (warmUpStarted) return
+        warmUpStarted = true
+        val appContext = context.applicationContext
+        kotlin.concurrent.thread(name = "dict-warmup", isDaemon = true) {
+            for (h in enabledHandles(appContext)) {
+                try {
+                    h.reader // lazy init = full key-index parse, cached after
+                    h.mddReader
+                } catch (t: Throwable) {
+                    // a broken dictionary must not stop warming the rest
+                }
+            }
+            try {
+                audioReaderList()
+            } catch (t: Throwable) {
+                // audio libraries are optional
+            }
+        }
     }
 
     /** Persist the current handle order (after reorder in management UI). */
