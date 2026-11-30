@@ -1,0 +1,267 @@
+package com.dannycom888.mydictionary
+
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.widget.ArrayAdapter
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.TextView
+import android.widget.Toast
+import kotlin.concurrent.thread
+
+/**
+ * 我的字典 — home screen: search box with merged as-you-type suggestions
+ * from all enabled dictionaries, lookup history, and entry points to
+ * dictionary management / folder access.
+ */
+class MainActivity : Activity() {
+
+    private val handler = Handler(Looper.getMainLooper())
+    private lateinit var searchBox: EditText
+    private lateinit var statusText: TextView
+    private lateinit var accessBox: LinearLayout
+    private lateinit var suggestionList: ListView
+    private lateinit var historyList: ListView
+    private lateinit var historyTitle: TextView
+    private var suggestionAdapter: ArrayAdapter<String>? = null
+    private var historyAdapter: ArrayAdapter<String>? = null
+    private var suggestSeq = 0
+
+    companion object {
+        private const val REQ_PICK_TREE = 1001
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        title = "我的字典"
+
+        val root = verticalLayout()
+
+        root.addView(textView("我的字典", 22f, bold = true))
+
+        searchBox = EditText(this).apply {
+            hint = "输入英文或中文查词"
+            setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            textSize = 18f
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                    val w = text.toString().trim()
+                    if (w.isNotEmpty()) openWord(w)
+                    true
+                } else false
+            }
+        }
+        root.addView(searchBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        val buttonRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        buttonRow.addView(button("查词") {
+            val w = searchBox.text.toString().trim()
+            if (w.isNotEmpty()) openWord(w)
+        })
+        buttonRow.addView(button("词典管理") {
+            startActivity(Intent(this, ManageActivity::class.java))
+        })
+        buttonRow.addView(button("重新扫描") {
+            rescan(showToast = true)
+        })
+        root.addView(buttonRow)
+
+        statusText = textView("", 13f)
+        root.addView(statusText)
+
+        accessBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(accessBox)
+
+        suggestionList = ListView(this)
+        suggestionList.setOnItemClickListener { _, _, position, _ ->
+            suggestionAdapter?.getItem(position)?.let { openWord(it) }
+        }
+        root.addView(suggestionList, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        historyTitle = textView("历史记录", 15f, bold = true)
+        root.addView(historyTitle)
+        historyList = ListView(this)
+        historyList.setOnItemClickListener { _, _, position, _ ->
+            historyAdapter?.getItem(position)?.let { openWord(it) }
+        }
+        root.addView(historyList, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        root.addView(button("清除历史") {
+            Library.clearHistory(this)
+            refreshHistory()
+        })
+
+        setContentView(root)
+
+        searchBox.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) {
+                scheduleSuggestions(s?.toString()?.trim() ?: "")
+            }
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+        })
+
+        rescan(showToast = false)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshAccessBox()
+        refreshStatus()
+        refreshHistory()
+    }
+
+    private fun rescan(showToast: Boolean) {
+        statusText.text = "正在扫描词典…"
+        thread {
+            Library.rescan(this)
+            handler.post {
+                refreshStatus()
+                refreshAccessBox()
+                refreshHistory()
+                if (showToast) {
+                    Toast.makeText(this, "已找到 ${Library.handles.size} 本词典", Toast.LENGTH_SHORT).show()
+                }
+                scheduleSuggestions(searchBox.text.toString().trim())
+            }
+        }
+    }
+
+    private fun refreshStatus() {
+        val n = Library.handles.size
+        val audio = Library.audioLibNames()
+        statusText.text = when {
+            n == 0 -> "还没有找到词典。\n请把词典文件夹拷进 ${Storage.rootDir().absolutePath}/Dicts/，" +
+                "把发音库（.mdd）放进 AudioLib/，然后点「重新扫描」。"
+            else -> "已加载 $n 本词典" +
+                (if (audio.isNotEmpty()) "，发音库 ${audio.size} 个" else "") +
+                (if (Library.backendDescription.isNotEmpty()) "（来源：${Library.backendDescription}）" else "")
+        }
+    }
+
+    private fun refreshAccessBox() {
+        accessBox.removeAllViews()
+        val needAccess = !Storage.hasAllFilesAccess(this) && Library.getSafTreeUri(this) == null
+        if (!needAccess) return
+        accessBox.addView(textView(
+            "提示：要读取文件管理器拷进 MyDictionary 的词典，需要「全部文件访问」权限，" +
+                "或在下面选一次 MyDictionary 文件夹。", 13f))
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        if (Build.VERSION.SDK_INT >= 30) {
+            row.addView(button("授予全部文件访问") {
+                try {
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:$packageName"),
+                    )
+                    startActivity(intent)
+                } catch (e: Exception) {
+                    startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                }
+            })
+        } else {
+            row.addView(button("授予存储权限") {
+                requestPermissions(
+                    arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE), 7)
+            })
+        }
+        row.addView(button("选择 MyDictionary 文件夹") {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+            startActivityForResult(intent, REQ_PICK_TREE)
+        })
+        accessBox.addView(row)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PICK_TREE && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            } catch (e: Exception) {
+                // best effort
+            }
+            Library.setSafTreeUri(this, uri)
+            rescan(showToast = true)
+        }
+    }
+
+    private fun scheduleSuggestions(prefix: String) {
+        val seq = ++suggestSeq
+        if (prefix.isEmpty()) {
+            suggestionAdapter = null
+            suggestionList.adapter = null
+            suggestionList.visibility = View.GONE
+            setHistoryVisible(true)
+            return
+        }
+        handler.postDelayed({
+            if (seq != suggestSeq) return@postDelayed
+            thread {
+                val merged = LinkedHashSet<String>()
+                for (h in Library.enabledHandles(this)) {
+                    try {
+                        h.reader?.suggestions(prefix, 30)?.let { merged.addAll(it) }
+                    } catch (e: Exception) {
+                        // skip broken dictionary
+                    }
+                    if (merged.size >= 40) break
+                }
+                val list = merged.take(40)
+                handler.post {
+                    if (seq != suggestSeq) return@post
+                    if (list.isEmpty()) {
+                        suggestionList.visibility = View.GONE
+                        setHistoryVisible(true)
+                    } else {
+                        suggestionAdapter = ArrayAdapter(
+                            this, android.R.layout.simple_list_item_1, list)
+                        suggestionList.adapter = suggestionAdapter
+                        suggestionList.visibility = View.VISIBLE
+                        setHistoryVisible(false)
+                    }
+                }
+            }
+        }, 200)
+    }
+
+    private fun setHistoryVisible(visible: Boolean) {
+        val v = if (visible) View.VISIBLE else View.GONE
+        historyTitle.visibility = v
+        historyList.visibility = v
+    }
+
+    private fun refreshHistory() {
+        val items = Library.history(this)
+        historyAdapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, items)
+        historyList.adapter = historyAdapter
+        historyTitle.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
+        historyList.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    private fun openWord(word: String) {
+        Library.addHistory(this, word)
+        startActivity(Intent(this, EntryActivity::class.java).apply {
+            putExtra(EntryActivity.EXTRA_WORD, word)
+        })
+    }
+}
