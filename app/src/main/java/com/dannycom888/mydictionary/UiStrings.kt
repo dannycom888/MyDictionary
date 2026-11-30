@@ -48,11 +48,9 @@ object UiStrings {
         val speak: String,
         val pronounce: String,
         val readSelection: String,
-        val selectFirst: String,
         val ttsLangUnavailable: String,
         val entryLoading: String,
         val ttsNotReady: String,
-        val noAudioUseSpeak: String,
         val audioNotFound: String,
     ) {
         fun noDicts(path: String): String = if (isZh)
@@ -130,11 +128,9 @@ object UiStrings {
             speak = "🔊 朗读",
             pronounce = "发音",
             readSelection = "朗读选中",
-            selectFirst = "请先在词条里长按选中一段文字",
             ttsLangUnavailable = "这个语言的朗读语音不可用，请先在系统设置里安装语音数据",
             entryLoading = "正在查词…",
             ttsNotReady = "朗读还没准备好",
-            noAudioUseSpeak = "发音库里没有这个词的音频，用「朗读」试试",
             audioNotFound = "没有找到这个发音",
         )
         Lang.EN -> S(
@@ -157,11 +153,9 @@ object UiStrings {
             speak = "🔊 Speak",
             pronounce = "Pronunciation",
             readSelection = "Read selection",
-            selectFirst = "Long-press to select text in the entry first",
             ttsLangUnavailable = "TTS voice for this language is unavailable — install voice data in system settings first",
             entryLoading = "Looking up…",
             ttsNotReady = "Text-to-speech is not ready yet",
-            noAudioUseSpeak = "No audio for this word in the pronunciation libraries — try Speak",
             audioNotFound = "No audio found for this sound",
         )
     }

@@ -37,6 +37,11 @@ import kotlin.concurrent.thread
  * process), and the WebView is stopped + destroyed in onDestroy with
  * every UI post guarded by the destroyed flag.
  *
+ * v1.0.5: no dead ends, silently — 「发音」 with no audio anywhere
+ * speaks the headword with TTS (no toast, per user), and 「朗读选中」
+ * with an empty selection reads the headword too. MDX "@@@LINK="
+ * redirect stubs are followed inside MDictReader.lookup.
+ *
  * Resource serving: relative references inside entry HTML are rewritten to
  * https://dict.local/<dictIndex>/<name> and intercepted here, resolved
  * from the dictionary's loose folder files first, then its paired .mdd.
@@ -250,7 +255,11 @@ class EntryActivity : Activity(), TextToSpeech.OnInitListener {
         speakRuns(engine, TtsRuns.split(word))
     }
 
-    /** 「朗读选中」: read the whole current WebView selection aloud. */
+    /**
+     * 「朗读选中」: read the whole current WebView selection aloud.
+     * v1.0.5: with NO selection this is not a dead end — it reads the
+     * headword itself, exactly like 「朗读」.
+     */
     private fun speakSelection() {
         val engine = tts
         if (engine == null || !ttsReady) {
@@ -267,13 +276,13 @@ class EntryActivity : Activity(), TextToSpeech.OnInitListener {
                     ""
                 }.trim()
                 if (selected.isEmpty()) {
-                    Toast.makeText(this, strings.selectFirst, Toast.LENGTH_SHORT).show()
+                    speakWord()
                 } else {
                     speakRuns(engine, TtsRuns.split(selected))
                 }
             }
         } catch (t: Throwable) {
-            Toast.makeText(this, strings.selectFirst, Toast.LENGTH_SHORT).show()
+            speakWord()
         }
     }
 
@@ -316,7 +325,10 @@ class EntryActivity : Activity(), TextToSpeech.OnInitListener {
             handler.post {
                 if (!alive()) return@post
                 if (bytes == null) {
-                    Toast.makeText(this, strings.noAudioUseSpeak, Toast.LENGTH_SHORT).show()
+                    // v1.0.5: no dead end, and no toast (user: 「不用提示，
+                    // 直接读出」) — when no pronunciation audio exists
+                    // anywhere, just speak the headword with TTS.
+                    speakWord()
                 } else {
                     playBytes(bytes, "mp3")
                 }

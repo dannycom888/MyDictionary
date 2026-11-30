@@ -77,4 +77,24 @@ class MDictReaderTest {
     fun missingWordReturnsNull() {
         assertEquals(null, reader.lookup("zzzznotaword"))
     }
+
+    @Test
+    fun lookupHaveFollowsLinkRedirect() {
+        // The sample stores "have" as the stub "@@@LINK=have/not have"
+        // (verified with the independent Python reader); the target key
+        // is "HAVE/NOT HAVE" with ~49.8k chars of real HTML.
+        val html = reader.lookup("have")
+        assertNotNull(html)
+        assertTrue(!html!!.trimStart().startsWith("@@@LINK="))
+        assertTrue(html.contains("HAVE/NOT HAVE"))
+        assertTrue(html.length > 40_000)
+    }
+
+    @Test
+    fun lookupActorFollowsLinkRedirect() {
+        // "actor" is likewise a stub for "ACTOR/ACTRESS" in the sample.
+        val html = reader.lookup("actor")
+        assertNotNull(html)
+        assertTrue(!html!!.trimStart().startsWith("@@@LINK="))
+    }
 }

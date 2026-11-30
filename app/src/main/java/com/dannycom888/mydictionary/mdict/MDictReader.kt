@@ -244,10 +244,21 @@ class MDictReader(
         return String(raw, charset).trim { it == '\u0000' }
     }
 
-    /** Exact lookup of entry text by word; null when absent. */
-    fun lookup(word: String): String? {
+    /** Raw entry text by word, exactly as stored; null when absent. */
+    private fun rawLookup(word: String): String? {
         val i = indexOf(word)
         return if (i < 0) null else entryText(i)
+    }
+
+    /**
+     * Exact lookup of entry text by word; null when absent.
+     * "@@@LINK=" redirect stubs are followed within this dictionary
+     * (see [LinkRedirect]); loops / missing targets fall back to the
+     * original stub text, so a stub still counts as "found".
+     */
+    fun lookup(word: String): String? {
+        val first = rawLookup(word) ?: return null
+        return LinkRedirect.resolve(first, lookup = { rawLookup(it) })
     }
 
     /** Resource bytes by MDD key (e.g. "\\word.mp3" or "word.mp3"). */
