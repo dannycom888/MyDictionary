@@ -36,16 +36,23 @@ class MDictReader(
     private val keyUpper: Array<String>
 
     /**
-     * Indices into the key arrays, sorted by [keyUpper] (stable). A file's
-     * key blocks are NOT guaranteed sorted by uppercased key — e.g. the
-     * Oxford all-in-one audio volume's keys are ordered by their lowercase
-     * form, so binary-searching keyUpper in file order misses existing
-     * keys (42k order inversions there). indexOf/suggestions therefore
-     * search through this permutation; returned indices stay file-order
-     * indices, which recordBytes relies on (record i spans
-     * keyOffsets[i]..keyOffsets[i+1]).
+     * Indices into the key arrays, sorted by [keyUpper] (stable) — built
+     * ONLY when the file's keys are not already in non-decreasing
+     * uppercase order. A file's key blocks are NOT guaranteed sorted by
+     * uppercased key — e.g. the Oxford all-in-one audio volume's keys
+     * are ordered by their lowercase form, so binary-searching keyUpper
+     * in file order misses existing keys (42k order inversions there).
+     * For such files indexOf/suggestions search through this
+     * permutation; returned indices stay file-order indices, which
+     * recordBytes relies on (record i spans keyOffsets[i]..keyOffsets[i+1]).
+     * Most files ARE uppercase-sorted, though, and for them the
+     * permutation is pure overhead (~4 bytes/key plus the sort), so it
+     * is skipped and the search runs on keyUpper directly (null here).
      */
-    private val sortedIdx: IntArray
+    private val sortedIdx: IntArray?
+
+    /** True when this file's keys needed the sorted permutation. */
+    val usesKeyPermutation: Boolean get() = sortedIdx != null
 
     private val recordBlockOffset: Long
     private val recordCompSizes: LongArray
@@ -130,11 +137,25 @@ class MDictReader(
         }
         keyOffsets = LongArray(keys.size) { keys[it].first }
         keyTexts = Array(keys.size) { keys[it].second }
-        keyUpper = Array(keys.size) { keys[it].second.uppercase() }
-        // Stable sort of indices by uppercase key (see sortedIdx doc).
-        val order = Array(keys.size) { it }
-        order.sortWith(compareBy { keyUpper[it] })
-        sortedIdx = IntArray(keys.size) { order[it] }
+        // Uppercase shadow array for case-insensitive search. When the
+        // uppercase form equals the original (all-caps or caseless keys),
+        // reuse the original instance instead of retaining a second copy
+        // of the same char data.
+        keyUpper = Array(keys.size) { i ->
+            val t = keys[i].second
+            val u = t.uppercase()
+            if (u == t) t else u
+        }
+        // Permutation only when file order is not already sorted by
+        // uppercase key (see sortedIdx doc).
+        sortedIdx = if (isSortedNonDecreasing(keyUpper)) {
+            null
+        } else {
+            // Stable sort of indices by uppercase key.
+            val order = Array(keys.size) { it }
+            order.sortWith(compareBy { keyUpper[it] })
+            IntArray(keys.size) { order[it] }
+        }
 
         // ---- record block info ----
         recordBlockOffset = pos
@@ -177,20 +198,23 @@ class MDictReader(
 
     fun headwords(): List<String> = keyTexts.asList()
 
+    /** Map a position in uppercase-sorted order to a file-order index. */
+    private fun fileIndex(sortedPos: Int): Int = sortedIdx?.get(sortedPos) ?: sortedPos
+
     /** Index of [word] (case-insensitive exact match), or -1. */
     fun indexOf(word: String): Int {
         val target = word.trim().uppercase()
         var lo = 0
-        var hi = sortedIdx.size - 1
+        var hi = keyUpper.size - 1
         while (lo <= hi) {
             val mid = (lo + hi) ushr 1
-            val cmp = keyUpper[sortedIdx[mid]].compareTo(target)
+            val cmp = keyUpper[fileIndex(mid)].compareTo(target)
             when {
                 cmp == 0 -> {
                     // walk back to the first duplicate (in sorted order)
                     var m = mid
-                    while (m > 0 && keyUpper[sortedIdx[m - 1]] == target) m--
-                    return sortedIdx[m]
+                    while (m > 0 && keyUpper[fileIndex(m - 1)] == target) m--
+                    return fileIndex(m)
                 }
                 cmp < 0 -> lo = mid + 1
                 else -> hi = mid - 1
@@ -204,15 +228,15 @@ class MDictReader(
         val p = prefix.trim().uppercase()
         if (p.isEmpty()) return emptyList()
         var lo = 0
-        var hi = sortedIdx.size
+        var hi = keyUpper.size
         while (lo < hi) {
             val mid = (lo + hi) ushr 1
-            if (keyUpper[sortedIdx[mid]] < p) lo = mid + 1 else hi = mid
+            if (keyUpper[fileIndex(mid)] < p) lo = mid + 1 else hi = mid
         }
         val out = ArrayList<String>()
         var j = lo
-        while (j < sortedIdx.size && keyUpper[sortedIdx[j]].startsWith(p) && out.size < limit) {
-            out.add(keyTexts[sortedIdx[j]])
+        while (j < keyUpper.size && keyUpper[fileIndex(j)].startsWith(p) && out.size < limit) {
+            out.add(keyTexts[fileIndex(j)])
             j++
         }
         return out
@@ -377,6 +401,14 @@ class MDictReader(
         /** Hard caps so corrupt data can never force a giant allocation. */
         const val MAX_BLOCK_BYTES: Long = 256L * 1024 * 1024
         const val MAX_ENTRY_BYTES: Long = 256L * 1024 * 1024
+
+        /** True when [upper] is in non-decreasing order (duplicates allowed). */
+        fun isSortedNonDecreasing(upper: Array<String>): Boolean {
+            for (i in 1 until upper.size) {
+                if (upper[i] < upper[i - 1]) return false
+            }
+            return true
+        }
 
         fun beInt(b: ByteArray, off: Int): Int =
             ((b[off].toInt() and 0xff) shl 24) or ((b[off + 1].toInt() and 0xff) shl 16) or

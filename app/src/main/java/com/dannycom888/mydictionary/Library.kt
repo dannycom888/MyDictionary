@@ -15,7 +15,7 @@ class DictHandle(val set: DictFileSet) {
     var loadError: String? = null
         private set
 
-    val reader: MDictReader? by lazy {
+    private val readerDelegate = lazy {
         try {
             MDictReader(set.openMdx(), isMdd = false)
         } catch (e: Exception) {
@@ -24,13 +24,20 @@ class DictHandle(val set: DictFileSet) {
         }
     }
 
+    /** The MDX reader, building its full key index on first access. */
+    val reader: MDictReader? get() = readerDelegate.value
+
     /**
-     * Readers for ALL of this dictionary's .mdd data volumes, in
-     * volume order (base first, then .1, .2, …). Lazily opened as one
-     * list; each volume that fails to open is skipped, so a folder
-     * with a single .mdd behaves exactly as before.
+     * Non-initializing peek: the reader if it has ALREADY been built,
+     * else null — never triggers construction. Ambient features like
+     * typing suggestions must use this: building a key index can cost
+     * tens of MB, and doing it on a background thread while the heap
+     * is nearly full is exactly how the v1.0.7 OOM crashes happened.
      */
-    val mddReaders: List<MDictReader> by lazy {
+    fun peekReader(): MDictReader? =
+        if (readerDelegate.isInitialized()) readerDelegate.value else null
+
+    private val mddReadersDelegate = lazy {
         try {
             set.openMdds().mapNotNull { src ->
                 try {
@@ -43,6 +50,18 @@ class DictHandle(val set: DictFileSet) {
             emptyList()
         }
     }
+
+    /**
+     * Readers for ALL of this dictionary's .mdd data volumes, in
+     * volume order (base first, then .1, .2, …). Lazily opened as one
+     * list; each volume that fails to open is skipped, so a folder
+     * with a single .mdd behaves exactly as before.
+     */
+    val mddReaders: List<MDictReader> get() = mddReadersDelegate.value
+
+    /** Non-initializing peek, same contract as [peekReader]. */
+    fun peekMddReaders(): List<MDictReader>? =
+        if (mddReadersDelegate.isInitialized()) mddReadersDelegate.value else null
 
     /** Search the .mdd volumes in order; first hit wins. */
     fun mddResource(name: String): ByteArray? {
@@ -193,11 +212,19 @@ object Library {
     private var warmUpStarted = false
 
     /**
-     * Pre-open the enabled dictionaries' readers on a background thread
-     * (v1.0.3 perf): the first lookup used to pay the full key-index
-     * parse of every dictionary one after another. Warm-up pays it once
-     * at startup instead. Never blocks the UI; failures are recorded on
-     * the handle (loadError) exactly as a lazy first open would do.
+     * Pre-open the enabled dictionaries' MDX readers on a background
+     * thread (v1.0.3 perf): the first lookup used to pay the full
+     * key-index parse of every dictionary one after another. Warm-up
+     * pays it once at startup instead. Never blocks the UI; failures
+     * are recorded on the handle (loadError) exactly as a lazy first
+     * open would do.
+     *
+     * v1.0.8 diet: MDD volumes and the AudioLib libraries are NOT
+     * pre-opened anymore — every resident key index eats heap for the
+     * whole session, and with a 256 MB heap the full set (12 MDX +
+     * all MDD volumes + both audio libraries) left ~15 MB free and
+     * the app OOM-crashed on ambient allocations. The first tap that
+     * actually needs a volume pays its one-time index build instead.
      */
     fun warmUp(context: Context) {
         if (warmUpStarted) return
@@ -207,15 +234,9 @@ object Library {
             for (h in enabledHandles(appContext)) {
                 try {
                     h.reader // lazy init = full key-index parse, cached after
-                    h.mddReaders
                 } catch (t: Throwable) {
                     // a broken dictionary must not stop warming the rest
                 }
-            }
-            try {
-                audioReaderList()
-            } catch (t: Throwable) {
-                // audio libraries are optional
             }
         }
     }

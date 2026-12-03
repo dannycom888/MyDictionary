@@ -304,7 +304,10 @@ class MainActivity : Activity() {
                 val merged = LinkedHashSet<String>()
                 for (h in Library.enabledHandles(this)) {
                     try {
-                        h.reader?.suggestions(prefix, 30)?.let { merged.addAll(it) }
+                        // Peek only: suggestions must NEVER trigger key-index
+                        // construction (v1.0.8 OOM fix) — dictionaries whose
+                        // reader is not built yet are simply skipped.
+                        h.peekReader()?.suggestions(prefix, 30)?.let { merged.addAll(it) }
                     } catch (e: Exception) {
                         // skip broken dictionary
                     }
