@@ -37,8 +37,8 @@ android {
         applicationId = "com.dannycom888.mydictionary"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.0.5"
+        versionCode = 7
+        versionName = "1.0.6"
     }
 
     if (canSignRelease) {
@@ -88,5 +88,10 @@ tasks.withType<Test>().configureEach {
         "mdx.sample.path",
         System.getenv("MDX_SAMPLE_PATH")
             ?: "/home/hatch/workspace/user/files/Longman_Language_Activator_82_hfoi.MDX",
+    )
+    systemProperty(
+        "oxford.sample.dir",
+        System.getenv("OXFORD_SAMPLE_DIR")
+            ?: "/home/hatch/workspace/my-dictionary/downloads/oxford-all-in-one-ogg",
     )
 }

@@ -35,6 +35,18 @@ class MDictReader(
     private val keyTexts: Array<String>
     private val keyUpper: Array<String>
 
+    /**
+     * Indices into the key arrays, sorted by [keyUpper] (stable). A file's
+     * key blocks are NOT guaranteed sorted by uppercased key — e.g. the
+     * Oxford all-in-one audio volume's keys are ordered by their lowercase
+     * form, so binary-searching keyUpper in file order misses existing
+     * keys (42k order inversions there). indexOf/suggestions therefore
+     * search through this permutation; returned indices stay file-order
+     * indices, which recordBytes relies on (record i spans
+     * keyOffsets[i]..keyOffsets[i+1]).
+     */
+    private val sortedIdx: IntArray
+
     private val recordBlockOffset: Long
     private val recordCompSizes: LongArray
     private val recordDecompSizes: LongArray
@@ -119,6 +131,10 @@ class MDictReader(
         keyOffsets = LongArray(keys.size) { keys[it].first }
         keyTexts = Array(keys.size) { keys[it].second }
         keyUpper = Array(keys.size) { keys[it].second.uppercase() }
+        // Stable sort of indices by uppercase key (see sortedIdx doc).
+        val order = Array(keys.size) { it }
+        order.sortWith(compareBy { keyUpper[it] })
+        sortedIdx = IntArray(keys.size) { order[it] }
 
         // ---- record block info ----
         recordBlockOffset = pos
@@ -165,16 +181,16 @@ class MDictReader(
     fun indexOf(word: String): Int {
         val target = word.trim().uppercase()
         var lo = 0
-        var hi = keyUpper.size - 1
+        var hi = sortedIdx.size - 1
         while (lo <= hi) {
             val mid = (lo + hi) ushr 1
-            val cmp = keyUpper[mid].compareTo(target)
+            val cmp = keyUpper[sortedIdx[mid]].compareTo(target)
             when {
                 cmp == 0 -> {
-                    // walk back to the first duplicate
+                    // walk back to the first duplicate (in sorted order)
                     var m = mid
-                    while (m > 0 && keyUpper[m - 1] == target) m--
-                    return m
+                    while (m > 0 && keyUpper[sortedIdx[m - 1]] == target) m--
+                    return sortedIdx[m]
                 }
                 cmp < 0 -> lo = mid + 1
                 else -> hi = mid - 1
@@ -188,16 +204,16 @@ class MDictReader(
         val p = prefix.trim().uppercase()
         if (p.isEmpty()) return emptyList()
         var lo = 0
-        var hi = keyUpper.size
+        var hi = sortedIdx.size
         while (lo < hi) {
             val mid = (lo + hi) ushr 1
-            if (keyUpper[mid] < p) lo = mid + 1 else hi = mid
+            if (keyUpper[sortedIdx[mid]] < p) lo = mid + 1 else hi = mid
         }
         val out = ArrayList<String>()
-        var i = lo
-        while (i < keyUpper.size && keyUpper[i].startsWith(p) && out.size < limit) {
-            out.add(keyTexts[i])
-            i++
+        var j = lo
+        while (j < sortedIdx.size && keyUpper[sortedIdx[j]].startsWith(p) && out.size < limit) {
+            out.add(keyTexts[sortedIdx[j]])
+            j++
         }
         return out
     }
@@ -444,7 +460,10 @@ class MDictReader(
 
         /** Candidate MDD keys for a resource reference from an entry. */
         fun resourceCandidates(name: String): List<String> {
-            val n = name.trim().replace('/', '\\').substringAfter("://", name.trim().replace('/', '\\'))
+            // Strip the scheme ("sound://", "entry://", …) BEFORE replacing
+            // '/' with '\\' — replacing first destroys the "://" delimiter,
+            // so the scheme was never stripped and every candidate missed.
+            val n = name.trim().substringAfter("://").replace('/', '\\')
             val bare = n.trimStart('\\')
             val withExt = if (bare.contains('.')) bare else "$bare.mp3"
             return listOf(n, "\\$bare", bare, "\\$withExt", withExt).distinct()

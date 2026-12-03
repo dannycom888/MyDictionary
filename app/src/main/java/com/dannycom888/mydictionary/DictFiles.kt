@@ -10,8 +10,9 @@ import java.io.File
 import java.io.FileInputStream
 
 /**
- * One dictionary's file set: an .mdx, its optional paired .mdd, and the
- * loose companion files (.css/.js/.png) living in the same folder.
+ * One dictionary's file set: an .mdx, its optional paired .mdd data
+ * volumes, and the loose companion files (.css/.js/.png) living in the
+ * same folder.
  * Two backends: direct files (All Files Access) and SAF (system picker).
  */
 interface DictFileSet {
@@ -19,10 +20,52 @@ interface DictFileSet {
     val displayName: String
     val totalSize: Long
     fun openMdx(): ByteSource
-    fun openMdd(): ByteSource?
+
+    /**
+     * ALL .mdd data volumes of this dictionary, in search order:
+     * the volume sharing the .mdx's basename first, then numbered
+     * siblings <base>.1.mdd, <base>.2.mdd … in numeric order.
+     * (Oxford all-in-one keeps its images in the base .mdd and ALL of
+     * its audio in the .1 volume — opening only one loses the other.)
+     */
+    fun openMdds(): List<ByteSource>
 
     /** Loose companion file by name (case-insensitive); null when absent. */
     fun looseFile(name: String): ByteArray?
+}
+
+/**
+ * Order [items] (candidate .mdd files) as data volumes for the .mdx
+ * whose basename (no extension) is [mdxBase]:
+ * same-basename volume first, then <base>.N.mdd by ascending N, then
+ * any remaining .mdd files by name. When no same-basename volume
+ * exists: all .mdd files sorted by name — unless [familyOnly], where
+ * a dictionary not living in its own folder (loose .mdx among others)
+ * gets no volumes rather than claiming its neighbours' files.
+ */
+private fun <T> orderMddVolumes(
+    items: List<T>,
+    nameOf: (T) -> String,
+    mdxBase: String,
+    familyOnly: Boolean = false,
+): List<T> {
+    val mdds = items.filter { nameOf(it).isMdd() }
+    val base = mdds.firstOrNull {
+        nameOf(it).substringBeforeLast('.').equals(mdxBase, true)
+    } ?: return if (familyOnly) emptyList() else mdds.sortedBy { nameOf(it).lowercase() }
+    val baseStem = nameOf(base).substringBeforeLast('.')
+    val numbered = ArrayList<Pair<Int, T>>()
+    val rest = ArrayList<T>()
+    for (m in mdds) {
+        if (nameOf(m) == nameOf(base)) continue
+        val stem = nameOf(m).substringBeforeLast('.')
+        val num = stem.takeIf { it.startsWith("$baseStem.", true) }
+            ?.substring(baseStem.length + 1)?.toIntOrNull()
+        if (num != null) numbered.add(num to m) else rest.add(m)
+    }
+    return listOf(base) +
+        numbered.sortedBy { it.first }.map { it.second } +
+        rest.sortedBy { nameOf(it).lowercase() }
 }
 
 /** A standalone .mdd (pronunciation library in AudioLib). */
@@ -33,7 +76,7 @@ private fun String.isMdd() = endsWith(".mdd", true)
 
 class FileDictFileSet(
     private val mdxFile: File,
-    private val mddFile: File?,
+    private val mddFiles: List<File>,
     private val folder: File,
     override val displayName: String,
 ) : DictFileSet {
@@ -42,7 +85,7 @@ class FileDictFileSet(
         folder.listFiles()?.filter { it.isFile }?.sumOf { it.length() } ?: mdxFile.length()
 
     override fun openMdx(): ByteSource = FileByteSource(mdxFile)
-    override fun openMdd(): ByteSource? = mddFile?.let { FileByteSource(it) }
+    override fun openMdds(): List<ByteSource> = mddFiles.map { FileByteSource(it) }
 
     override fun looseFile(name: String): ByteArray? {
         val base = name.replace('\\', '/').substringAfterLast('/')
@@ -63,19 +106,25 @@ class FileDictFileSet(
                     val files = child.listFiles() ?: continue
                     val mdx = files.filter { it.isFile && it.name.isMdx() }
                         .sortedBy { it.name.lowercase() }.firstOrNull() ?: continue
-                    val mdd = files.filter { it.isFile && it.name.isMdd() }
-                        .firstOrNull { it.nameWithoutExtension.equals(mdx.nameWithoutExtension, true) }
-                        ?: files.filter { it.isFile && it.name.isMdd() }
-                            .sortedBy { it.name.lowercase() }.firstOrNull()
-                    out.add(FileDictFileSet(mdx, mdd, child, child.name))
+                    val mdds = orderMddVolumes(
+                        files.filter { it.isFile },
+                        { it.name },
+                        mdx.nameWithoutExtension,
+                    )
+                    out.add(FileDictFileSet(mdx, mdds, child, child.name))
                 } else if (child.isFile && child.name.isMdx()) {
-                    val mdd = children.firstOrNull {
-                        it.isFile && it.name.isMdd() &&
-                            it.nameWithoutExtension.equals(child.nameWithoutExtension, true)
-                    }
+                    // Loose .mdx in the Dicts root: only its own basename
+                    // family (base + numbered siblings), never a
+                    // neighbour dictionary's volumes.
+                    val mdds = orderMddVolumes(
+                        children.filter { it.isFile },
+                        { it.name },
+                        child.nameWithoutExtension,
+                        familyOnly = true,
+                    )
                     out.add(
                         FileDictFileSet(
-                            child, mdd, dictsDir,
+                            child, mdds, dictsDir,
                             child.nameWithoutExtension,
                         )
                     )
@@ -89,7 +138,7 @@ class FileDictFileSet(
 class SafDictFileSet(
     private val context: Context,
     private val mdxDoc: DocumentFile,
-    private val mddDoc: DocumentFile?,
+    private val mddDocs: List<DocumentFile>,
     private val folderDoc: DocumentFile,
     override val displayName: String,
 ) : DictFileSet {
@@ -105,7 +154,7 @@ class SafDictFileSet(
     }
 
     override fun openMdx(): ByteSource = open(mdxDoc)
-    override fun openMdd(): ByteSource? = mddDoc?.let { open(it) }
+    override fun openMdds(): List<ByteSource> = mddDocs.map { open(it) }
 
     override fun looseFile(name: String): ByteArray? {
         val base = name.replace('\\', '/').substringAfterLast('/')
@@ -126,16 +175,26 @@ class SafDictFileSet(
                 it.isDirectory && (it.name ?: "").equals("Dicts", true)
             } ?: root
             val out = ArrayList<SafDictFileSet>()
-            for (child in dictsDir.listFiles().sortedBy { (it.name ?: "").lowercase() }) {
+            val rootFiles = dictsDir.listFiles()
+            for (child in rootFiles.sortedBy { (it.name ?: "").lowercase() }) {
                 if (child.isDirectory) {
                     val files = child.listFiles()
                     val mdx = files.filter { it.isFile && (it.name ?: "").isMdx() }
                         .sortedBy { (it.name ?: "").lowercase() }.firstOrNull() ?: continue
-                    val mdd = files.filter { it.isFile && (it.name ?: "").isMdd() }
-                        .sortedBy { (it.name ?: "").lowercase() }.firstOrNull()
-                    out.add(SafDictFileSet(context, mdx, mdd, child, child.name ?: "词典"))
+                    val mdds = orderMddVolumes(
+                        files.filter { it.isFile },
+                        { it.name ?: "" },
+                        (mdx.name ?: "").substringBeforeLast('.'),
+                    )
+                    out.add(SafDictFileSet(context, mdx, mdds, child, child.name ?: "词典"))
                 } else if (child.isFile && (child.name ?: "").isMdx()) {
-                    out.add(SafDictFileSet(context, child, null, dictsDir, (child.name ?: "词典").substringBeforeLast('.')))
+                    val mdds = orderMddVolumes(
+                        rootFiles.filter { it.isFile },
+                        { it.name ?: "" },
+                        (child.name ?: "").substringBeforeLast('.'),
+                        familyOnly = true,
+                    )
+                    out.add(SafDictFileSet(context, child, mdds, dictsDir, (child.name ?: "词典").substringBeforeLast('.')))
                 }
             }
             val audioDir = root.listFiles().firstOrNull {

@@ -24,23 +24,43 @@ class DictHandle(val set: DictFileSet) {
         }
     }
 
-    val mddReader: MDictReader? by lazy {
+    /**
+     * Readers for ALL of this dictionary's .mdd data volumes, in
+     * volume order (base first, then .1, .2, …). Lazily opened as one
+     * list; each volume that fails to open is skipped, so a folder
+     * with a single .mdd behaves exactly as before.
+     */
+    val mddReaders: List<MDictReader> by lazy {
         try {
-            set.openMdd()?.let { MDictReader(it, isMdd = true) }
+            set.openMdds().mapNotNull { src ->
+                try {
+                    MDictReader(src, isMdd = true)
+                } catch (e: Exception) {
+                    null
+                }
+            }
         } catch (e: Exception) {
-            null
+            emptyList()
         }
+    }
+
+    /** Search the .mdd volumes in order; first hit wins. */
+    fun mddResource(name: String): ByteArray? {
+        for (r in mddReaders) {
+            try {
+                r.resource(name)?.let { return it }
+            } catch (e: Exception) {
+                // keep looking in the next volume
+            }
+        }
+        return null
     }
 
     fun resource(name: String): ByteArray? {
         // loose file first (BlueDict folders carry .css/.js/.png loose),
-        // then the paired .mdd.
+        // then the paired .mdd volumes.
         set.looseFile(name)?.let { return it }
-        return try {
-            mddReader?.resource(name)
-        } catch (e: Exception) {
-            null
-        }
+        return mddResource(name)
     }
 }
 
@@ -100,12 +120,23 @@ object Library {
     /** Rescan storage; applies the persisted user order to the result. */
     @Synchronized
     fun rescan(context: Context) {
-        Storage.ensureFoldersMediaStore(context)
+        // _.keep placeholders exist only to conjure the folder tree via
+        // MediaStore before the app can read storage at all. Once All
+        // Files Access or a SAF grant exists they serve no purpose —
+        // and on some devices the existence check misses, so every
+        // rescan used to drop yet another copy (_ (2).keep, _ (3).keep…).
+        if (!Storage.hasAllFilesAccess(context) && getSafTreeUri(context) == null) {
+            Storage.ensureFoldersMediaStore(context)
+        }
         var sets: List<DictFileSet> = emptyList()
         var audio: List<MddSource> = emptyList()
         var backend = ""
         if (Storage.hasAllFilesAccess(context)) {
             Storage.ensureFoldersDirect()
+            // Direct access exists: clean up the _.keep placeholders
+            // the MediaStore path created in earlier versions (they
+            // multiplied on some devices). SAF path never deletes.
+            Storage.deleteStrayKeepPlaceholders()
             val (d, a) = Storage.scanFileBackend()
             sets = d
             audio = a
@@ -176,7 +207,7 @@ object Library {
             for (h in enabledHandles(appContext)) {
                 try {
                     h.reader // lazy init = full key-index parse, cached after
-                    h.mddReader
+                    h.mddReaders
                 } catch (t: Throwable) {
                     // a broken dictionary must not stop warming the rest
                 }
@@ -225,7 +256,7 @@ object Library {
 
     fun audioLibNames(): List<String> = audioSources.map { it.name }
 
-    /** Find pronunciation audio bytes in AudioLib, then in each dict's .mdd. */
+    /** Find pronunciation audio bytes in AudioLib, then in each dict's .mdd volumes. */
     fun findAudio(name: String, dictsInOrder: List<DictHandle>): ByteArray? {
         for (r in audioReaderList()) {
             try {
@@ -236,7 +267,7 @@ object Library {
         }
         for (h in dictsInOrder) {
             try {
-                h.mddReader?.resource(name)?.let { return it }
+                h.mddResource(name)?.let { return it }
             } catch (e: Exception) {
                 // keep looking
             }

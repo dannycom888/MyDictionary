@@ -85,6 +85,44 @@ object Storage {
         }
     }
 
+    private val KEEP_DEDUP_NAME = Regex("""^_ \(\d+\)\.keep$""")
+
+    /**
+     * True only for this app's own MediaStore placeholder files:
+     * named exactly "_.keep" or a system dedup variant "_ (N).keep",
+     * and at most 1 byte (the app wrote exactly 1 byte). Pure —
+     * unit-tested; folder scoping is the caller's job.
+     */
+    fun isStrayKeepPlaceholder(name: String, sizeBytes: Long): Boolean =
+        sizeBytes <= 1 && (name == "_.keep" || KEEP_DEDUP_NAME.matches(name))
+
+    /**
+     * Delete stray _.keep placeholders from the three app folders
+     * (MyDictionary/, MyDictionary/Dicts/, MyDictionary/AudioLib/).
+     * Direct-file access only — never called on the SAF path.
+     * Conservative by construction: only the exact placeholder name
+     * pattern at <= 1 byte, only files directly inside those three
+     * folders (dictionary subfolders are never entered). Best-effort
+     * and silent.
+     */
+    fun deleteStrayKeepPlaceholders() {
+        for (dir in listOf(rootDir(), dictsDir(), audioDir())) {
+            try {
+                dir.listFiles()?.forEach { f ->
+                    try {
+                        if (f.isFile && isStrayKeepPlaceholder(f.name, f.length())) {
+                            f.delete()
+                        }
+                    } catch (e: Exception) {
+                        // best effort per file
+                    }
+                }
+            } catch (e: Exception) {
+                // best effort per folder
+            }
+        }
+    }
+
     fun scanFileBackend(): Pair<List<DictFileSet>, List<MddSource>> {
         val dicts = FileDictFileSet.scan(dictsDir())
         val audio = ArrayList<MddSource>()
