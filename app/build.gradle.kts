@@ -37,8 +37,8 @@ android {
         applicationId = "com.dannycom888.mydictionary"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.0.6"
+        versionCode = 8
+        versionName = "1.0.7"
     }
 
     if (canSignRelease) {

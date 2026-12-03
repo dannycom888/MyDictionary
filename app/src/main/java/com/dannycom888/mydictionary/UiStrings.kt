@@ -52,6 +52,9 @@ object UiStrings {
         val entryLoading: String,
         val ttsNotReady: String,
         val audioNotFound: String,
+        val crashLog: String,
+        val crashLogNone: String,
+        val share: String,
     ) {
         fun noDicts(path: String): String = if (isZh)
             "还没有找到词典。\n请把词典文件夹拷进 $path/Dicts/，把发音库（.mdd）放进 AudioLib/，然后点「重新扫描」。"
@@ -132,6 +135,9 @@ object UiStrings {
             entryLoading = "正在查词…",
             ttsNotReady = "朗读还没准备好",
             audioNotFound = "没有找到这个发音",
+            crashLog = "崩溃日志",
+            crashLogNone = "暂无记录",
+            share = "分享",
         )
         Lang.EN -> S(
             appTitle = "My Dictionary",
@@ -157,6 +163,9 @@ object UiStrings {
             entryLoading = "Looking up…",
             ttsNotReady = "Text-to-speech is not ready yet",
             audioNotFound = "No audio found for this sound",
+            crashLog = "Crash log",
+            crashLogNone = "No crash log yet",
+            share = "Share",
         )
     }
 

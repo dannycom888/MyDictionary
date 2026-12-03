@@ -42,6 +42,10 @@ import kotlin.concurrent.thread
  * with an empty selection reads the headword too. MDX "@@@LINK="
  * redirect stubs are followed inside MDictReader.lookup.
  *
+ * v1.0.7 (diagnostic only): each lookup leaves breadcrumb markers in
+ * /MyDictionary/lookup-trace.txt via [LookupTrace]; lookup and render
+ * behavior are otherwise unchanged.
+ *
  * Resource serving: relative references inside entry HTML are rewritten to
  * https://dict.local/<dictIndex>/<name> and intercepted here, resolved
  * from the dictionary's loose folder files first, then its paired .mdd.
@@ -134,17 +138,24 @@ class EntryActivity : Activity(), TextToSpeech.OnInitListener {
                 emptyList()
             }
             dictsInOrder = handles
+            // v1.0.7 diagnostic: fresh breadcrumb trace for this lookup.
+            LookupTrace.begin(word, handles.size)
             handler.post {
                 if (!alive()) return@post
                 if (handles.isEmpty()) {
                     statusText.text = strings.noEnabled()
-                    webView.loadDataWithBaseURL(RES_HOST, buildPage(""), "text/html", "utf-8", null)
+                    val emptyPage = buildPage("")
+                    LookupTrace.append("RENDER chars=${emptyPage.length}")
+                    webView.loadDataWithBaseURL(RES_HOST, emptyPage, "text/html", "utf-8", null)
+                    LookupTrace.append("COMPLETE")
                     return@post
                 }
                 // Skeleton page first: ordered placeholders, filled as
                 // each dictionary's lookup completes.
+                val skeleton = buildSkeleton(handles)
+                LookupTrace.append("RENDER chars=${skeleton.length}")
                 webView.loadDataWithBaseURL(
-                    RES_HOST, buildSkeleton(handles), "text/html", "utf-8", null)
+                    RES_HOST, skeleton, "text/html", "utf-8", null)
                 startParallelLookup(handles)
             }
         }
@@ -160,10 +171,16 @@ class EntryActivity : Activity(), TextToSpeech.OnInitListener {
         lookupPool = pool
         handles.forEachIndexed { idx, handle ->
             pool.execute {
-                val filledHtml: String? = try {
-                    handle.reader?.lookup(word)?.let { rewriteRefs(it, idx) }
+                // v1.0.7 diagnostic breadcrumbs (never affect the lookup).
+                LookupTrace.append("BEGIN ${handle.name}")
+                val entry: String? = try {
+                    handle.reader?.lookup(word)
                 } catch (t: Throwable) {
                     null // one broken dictionary must not kill the page
+                }
+                LookupTrace.append("DONE ${handle.name} chars=${entry?.length ?: -1}")
+                val filledHtml: String? = entry?.let {
+                    try { rewriteRefs(it, idx) } catch (t: Throwable) { null }
                 }
                 if (filledHtml != null) found.incrementAndGet()
                 val d = done.incrementAndGet()
@@ -176,6 +193,7 @@ class EntryActivity : Activity(), TextToSpeech.OnInitListener {
                     } else {
                         strings.progress(d, total, found.get())
                     }
+                    if (d >= total) LookupTrace.append("COMPLETE")
                 }
             }
         }
@@ -188,6 +206,9 @@ class EntryActivity : Activity(), TextToSpeech.OnInitListener {
             pendingFills.add(idx to entryHtml)
             return
         }
+        // v1.0.7 diagnostic: mark each progressive section injection.
+        LookupTrace.append(
+            "RENDER ${dictsInOrder.getOrNull(idx)?.name ?: "?"} chars=${entryHtml.length}")
         try {
             webView.evaluateJavascript(
                 "document.getElementById('sec-$idx').innerHTML = " +
